@@ -1,0 +1,24 @@
+# Steelmoth Device Bridge — Profile B: Dedicated Wiped Spare Physical Android Phone (USB ADB)
+#
+# Usage:
+#   docker compose -f docker-compose.usb.yml up -d --build
+#
+# WARNING: Never connect your personal daily-driver phone. Use only a factory-wiped spare
+# Android device with zero banking apps, zero payment cards, and zero personal 2FA accounts.
+
+services:
+  device-gateway:
+    build:
+      context: ./gateway
+    restart: unless-stopped
+    privileged: true
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DEVICE_BRIDGE_PORT: ${DEVICE_BRIDGE_PORT:-8095}
+      DEVICE_BRIDGE_BIND: 0.0.0.0
+    ports:
+      - "${DEVICE_BRIDGE_HOST_BIND:-127.0.0.1}:${DEVICE_BRIDGE_PORT:-8095}:${DEVICE_BRIDGE_PORT:-8095}"
