@@ -5,6 +5,14 @@
   "license": "Apache-2.0",
   "type": "module",
   "description": "Zero-dependency Streamable HTTP MCP gateway and Live Human Viewer for isolated mobile app control in Steelmoth.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/canarybuilds/Steelmoth-Device-Bridge.git"
+  },
+  "homepage": "https://github.com/canarybuilds/Steelmoth-Device-Bridge#readme",
+  "bugs": {
+    "url": "https://github.com/canarybuilds/Steelmoth-Device-Bridge/issues"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",

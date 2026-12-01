@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Steelmoth Device Bridge — One-Liner Installer (Steelmoth Official Plugin #2)
+# Steelmoth Device Bridge — One-Liner Installer for Steelmoth
 #
-# Usage (public repo):
+# Usage:
 #   curl -fsSL https://raw.githubusercontent.com/canarybuilds/Steelmoth-Device-Bridge/main/install.sh | bash
 #
-# Usage (private repo via GitHub CLI):
+# Usage (via GitHub CLI):
 #   gh api repos/canarybuilds/Steelmoth-Device-Bridge/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
 #
 # Flags:
