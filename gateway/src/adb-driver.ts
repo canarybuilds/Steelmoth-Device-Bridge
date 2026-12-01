@@ -19,6 +19,9 @@ export interface DeviceInfo {
   width: number;
   height: number;
   connected: boolean;
+  booting?: boolean;
+  activeApp?: string;
+  detail?: string;
 }
 
 export interface DeviceDriver {
@@ -38,6 +41,52 @@ export interface DeviceDriver {
   installApkFromOwner?(apkPath: string, serial?: string): Promise<string>;
 }
 
+export interface AdbDeviceEntry {
+  serial: string;
+  state: string;
+}
+
+/** Parse `adb devices` output into structured serial + state entries. */
+export function parseAdbDevices(stdout: string): AdbDeviceEntry[] {
+  const entries: AdbDeviceEntry[] = [];
+  for (const rawLine of String(stdout ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^list of devices attached/i.test(line) || line.startsWith('*')) continue;
+    const m = /^(\S+)\s+(\S+)/.exec(line);
+    if (m) entries.push({ serial: m[1], state: m[2].toLowerCase() });
+  }
+  return entries;
+}
+
+/** True when an ADB serial is a TCP `host:port` target (e.g. `android-emulator:5555` or `172.31.240.10:5555`). */
+export function isNetworkAdbSerial(serial: string): boolean {
+  const s = String(serial ?? '').trim();
+  if (!s || s.startsWith('emulator-')) return false;
+  return /^[^/\s:]+:\d{2,5}$/.test(s);
+}
+
+/** Extract foreground Android package name from `dumpsys window` / `dumpsys activity` text. */
+export function extractForegroundPackage(dumpsysText: string): string | undefined {
+  const m = /(?:mCurrentFocus|topResumedActivity|mResumedActivity)=[^\n]*?\s([a-zA-Z0-9._]+)\/[a-zA-Z0-9._$]+/.exec(
+    String(dumpsysText ?? ''),
+  );
+  return m?.[1] || undefined;
+}
+
+function isValidPngBuffer(buf: Buffer): boolean {
+  return (
+    buf.length > 64 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  );
+}
+
 const ANDROID_KEYCODES: Record<string, string> = {
   back: 'KEYCODE_BACK',
   home: 'KEYCODE_HOME',
@@ -48,36 +97,124 @@ const ANDROID_KEYCODES: Record<string, string> = {
   volume_down: 'KEYCODE_VOLUME_DOWN',
 };
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export type ExecFileFn = (
+  cmd: string,
+  args: string[],
+  opts?: { timeout?: number; maxBuffer?: number; encoding?: BufferEncoding | 'buffer' },
+) => Promise<{ stdout: string | Buffer; stderr: string | Buffer }>;
+
 export class AdbDeviceDriver implements DeviceDriver {
   readonly backend = 'android-adb' as const;
   private readonly adbBin: string;
   private readonly defaultSerial: string;
+  private readonly execFn: ExecFileFn;
 
-  constructor(opts: { adbBin?: string; defaultSerial?: string } = {}) {
+  constructor(opts: { adbBin?: string; defaultSerial?: string; execFn?: ExecFileFn } = {}) {
     this.adbBin = opts.adbBin || process.env.ADB_BIN || 'adb';
-    this.defaultSerial = opts.defaultSerial || process.env.ANDROID_SERIAL || '';
+    this.defaultSerial = (opts.defaultSerial ?? process.env.ANDROID_SERIAL ?? '').trim();
+    this.execFn = opts.execFn ?? ((cmd, args, o) => execFileAsync(cmd, args, o as any));
   }
 
-  private async resolveSerial(serial?: string): Promise<string> {
-    const explicit = (serial || this.defaultSerial).trim();
-    if (explicit) return explicit;
-    const { stdout } = await execFileAsync(this.adbBin, ['devices'], { timeout: 8000 });
-    for (const line of stdout.split('\n').slice(1)) {
-      const m = /^(\S+)\s+device\b/.exec(line.trim());
-      if (m) return m[1];
+  private async listDevices(timeout = 6000): Promise<AdbDeviceEntry[]> {
+    const { stdout } = await this.execFn(this.adbBin, ['devices'], { timeout });
+    return parseAdbDevices(Buffer.isBuffer(stdout) ? stdout.toString('utf8') : stdout);
+  }
+
+  private async connectNetworkTarget(target: string, forceReconnect = false, timeout = 6000): Promise<void> {
+    if (!isNetworkAdbSerial(target)) return;
+    if (forceReconnect) {
+      await this.execFn(this.adbBin, ['disconnect', target], { timeout: 4000 }).catch(() => {});
     }
-    throw new Error('No online Android emulator or USB device found via ADB.');
+    await this.execFn(this.adbBin, ['connect', target], { timeout }).catch(() => {});
   }
 
-  private async adb(args: string[], serial?: string, timeout = 15_000): Promise<string> {
-    const s = await this.resolveSerial(serial);
-    const { stdout } = await execFileAsync(this.adbBin, ['-s', s, ...args], { timeout, maxBuffer: 12 * 1024 * 1024 });
-    return stdout;
+  /**
+   * Ensure the target ADB device is genuinely online (`device` state in `adb devices`)
+   * and optionally wait until Android finishes booting (`sys.boot_completed == 1`).
+   */
+  private async ensureReady(serial?: string, opts: { waitForBootMs?: number } = {}): Promise<string> {
+    const explicit = (serial || this.defaultSerial).trim();
+    const waitBudgetMs = Math.max(0, opts.waitForBootMs ?? 12_000);
+    const deadline = Date.now() + waitBudgetMs;
+
+    for (;;) {
+      let devices = await this.listDevices();
+      let chosen = explicit
+        ? devices.find((d) => d.serial === explicit)
+        : (devices.find((d) => d.state === 'device') ?? devices[0]);
+
+      if (explicit && (!chosen || chosen.state !== 'device') && isNetworkAdbSerial(explicit)) {
+        await this.connectNetworkTarget(explicit, chosen?.state === 'offline');
+        devices = await this.listDevices();
+        chosen = devices.find((d) => d.serial === explicit);
+      }
+
+      if (!chosen) {
+        if (Date.now() < deadline) {
+          await sleep(1500);
+          continue;
+        }
+        throw new Error(
+          explicit
+            ? `Android device "${explicit}" is not reachable via ADB yet (the emulator container may still be starting or offline).`
+            : 'No online Android emulator or USB device found via ADB.',
+        );
+      }
+
+      if (chosen.state === 'unauthorized') {
+        throw new Error(
+          `Android device "${chosen.serial}" is unauthorized for ADB debugging. Accept the "Allow USB debugging?" prompt on the device screen.`,
+        );
+      }
+
+      if (chosen.state !== 'device') {
+        if (Date.now() < deadline) {
+          if (isNetworkAdbSerial(chosen.serial)) {
+            await this.connectNetworkTarget(chosen.serial, true);
+          }
+          await sleep(1500);
+          continue;
+        }
+        throw new Error(`Android device "${chosen.serial}" is currently ${chosen.state} in ADB.`);
+      }
+
+      try {
+        const bootRaw = await this.rawAdb(chosen.serial, ['shell', 'getprop', 'sys.boot_completed'], 5000);
+        if (bootRaw.trim() === '1') {
+          return chosen.serial;
+        }
+      } catch (err) {
+        if (isNetworkAdbSerial(chosen.serial)) {
+          await this.connectNetworkTarget(chosen.serial, true);
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(
+            `Could not verify Android boot state on "${chosen.serial}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      if (Date.now() >= deadline) {
+        throw new Error(
+          'Android device is connected to ADB, but Android is still booting up (usually takes 30–60 seconds on first start). Try again shortly.',
+        );
+      }
+      await sleep(1500);
+    }
   }
 
-  private async adbBuffer(args: string[], serial?: string, timeout = 15_000): Promise<Buffer> {
-    const s = await this.resolveSerial(serial);
-    const { stdout } = await execFileAsync(this.adbBin, ['-s', s, ...args], {
+  private async rawAdb(targetSerial: string, args: string[], timeout = 15_000): Promise<string> {
+    const { stdout } = await this.execFn(this.adbBin, ['-s', targetSerial, ...args], {
+      timeout,
+      maxBuffer: 12 * 1024 * 1024,
+    });
+    return Buffer.isBuffer(stdout) ? stdout.toString('utf8') : stdout;
+  }
+
+  private async rawAdbBuffer(targetSerial: string, args: string[], timeout = 15_000): Promise<Buffer> {
+    const { stdout } = await this.execFn(this.adbBin, ['-s', targetSerial, ...args], {
       timeout,
       encoding: 'buffer',
       maxBuffer: 16 * 1024 * 1024,
@@ -85,33 +222,140 @@ export class AdbDeviceDriver implements DeviceDriver {
     return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
   }
 
-  async status(serial?: string): Promise<DeviceInfo> {
+  private isTransientDisconnectError(err: unknown): boolean {
+    const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+    return msg.includes('not found') || msg.includes('device offline') || msg.includes('closed') || msg.includes('protocol fault');
+  }
+
+  private async adb(args: string[], serial?: string, timeout = 15_000): Promise<string> {
+    const s = await this.ensureReady(serial);
     try {
-      const s = await this.resolveSerial(serial);
-      const [model, osVersion, wmSize] = await Promise.all([
-        this.adb(['shell', 'getprop', 'ro.product.model'], s, 5000).catch(() => 'Android'),
-        this.adb(['shell', 'getprop', 'ro.build.version.release'], s, 5000).catch(() => ''),
-        this.adb(['shell', 'wm', 'size'], s, 5000).catch(() => '1080x1920'),
+      return await this.rawAdb(s, args, timeout);
+    } catch (err) {
+      if (isNetworkAdbSerial(s) && this.isTransientDisconnectError(err)) {
+        await this.connectNetworkTarget(s, true);
+        return this.rawAdb(s, args, timeout);
+      }
+      throw err;
+    }
+  }
+
+  private async adbBuffer(args: string[], serial?: string, timeout = 15_000): Promise<Buffer> {
+    const s = await this.ensureReady(serial);
+    try {
+      return await this.rawAdbBuffer(s, args, timeout);
+    } catch (err) {
+      if (isNetworkAdbSerial(s) && this.isTransientDisconnectError(err)) {
+        await this.connectNetworkTarget(s, true);
+        return this.rawAdbBuffer(s, args, timeout);
+      }
+      throw err;
+    }
+  }
+
+  async status(serial?: string): Promise<DeviceInfo> {
+    const explicit = (serial || this.defaultSerial).trim();
+    try {
+      let devices = await this.listDevices(4000);
+      let chosen = explicit
+        ? devices.find((d) => d.serial === explicit)
+        : (devices.find((d) => d.state === 'device') ?? devices[0]);
+
+      if (explicit && (!chosen || chosen.state !== 'device') && isNetworkAdbSerial(explicit)) {
+        await this.connectNetworkTarget(explicit, chosen?.state === 'offline', 4000);
+        devices = await this.listDevices(4000);
+        chosen = devices.find((d) => d.serial === explicit);
+      }
+
+      if (!chosen) {
+        return {
+          platform: 'android',
+          serial: explicit,
+          model: 'Disconnected',
+          osVersion: '',
+          width: 0,
+          height: 0,
+          connected: false,
+          booting: false,
+          detail: explicit
+            ? `No ADB connection to ${explicit} yet (emulator may still be starting or offline).`
+            : 'No Android device detected via ADB.',
+        };
+      }
+
+      if (chosen.state === 'unauthorized') {
+        return {
+          platform: 'android',
+          serial: chosen.serial,
+          model: 'Unauthorized',
+          osVersion: '',
+          width: 0,
+          height: 0,
+          connected: false,
+          booting: false,
+          detail: 'Accept the "Allow USB debugging?" authorization prompt on the device screen.',
+        };
+      }
+
+      if (chosen.state !== 'device') {
+        return {
+          platform: 'android',
+          serial: chosen.serial,
+          model: 'Offline',
+          osVersion: '',
+          width: 0,
+          height: 0,
+          connected: false,
+          booting: false,
+          detail: `ADB reports device "${chosen.serial}" in state "${chosen.state}".`,
+        };
+      }
+
+      const bootCompleted = (await this.rawAdb(chosen.serial, ['shell', 'getprop', 'sys.boot_completed'], 4000)).trim();
+      if (bootCompleted !== '1') {
+        return {
+          platform: 'android',
+          serial: chosen.serial,
+          model: 'Booting Android…',
+          osVersion: '',
+          width: 0,
+          height: 0,
+          connected: false,
+          booting: true,
+          detail: 'Android system is still booting up (usually 30–60 seconds on first start).',
+        };
+      }
+
+      const [model, osVersion, wmSize, windowFocus] = await Promise.all([
+        this.rawAdb(chosen.serial, ['shell', 'getprop', 'ro.product.model'], 5000),
+        this.rawAdb(chosen.serial, ['shell', 'getprop', 'ro.build.version.release'], 5000).catch(() => ''),
+        this.rawAdb(chosen.serial, ['shell', 'wm', 'size'], 5000).catch(() => ''),
+        this.rawAdb(chosen.serial, ['shell', 'dumpsys', 'window', 'displays'], 5000).catch(() => ''),
       ]);
       const sm = /(\d+)x(\d+)/.exec(wmSize);
+      const activeApp = extractForegroundPackage(windowFocus);
       return {
         platform: 'android',
-        serial: s,
+        serial: chosen.serial,
         model: model.trim() || 'Android',
         osVersion: osVersion.trim(),
         width: sm ? Number(sm[1]) : 1080,
         height: sm ? Number(sm[2]) : 1920,
         connected: true,
+        booting: false,
+        ...(activeApp ? { activeApp } : {}),
       };
-    } catch {
+    } catch (err) {
       return {
         platform: 'android',
-        serial: serial || this.defaultSerial || '',
+        serial: explicit,
         model: 'Disconnected',
         osVersion: '',
         width: 0,
         height: 0,
         connected: false,
+        booting: false,
+        detail: err instanceof Error ? err.message : String(err),
       };
     }
   }
@@ -126,14 +370,44 @@ export class AdbDeviceDriver implements DeviceDriver {
   }
 
   async getUiTree(serial?: string, maxElements = 80): Promise<CompactUiElement[]> {
-    const s = await this.resolveSerial(serial);
-    await this.adb(['shell', 'uiautomator', 'dump', '/sdcard/window_dump.xml'], s, 12_000);
-    const xml = await this.adb(['exec-out', 'cat', '/sdcard/window_dump.xml'], s, 10_000);
+    const s = await this.ensureReady(serial);
+    await this.rawAdb(s, ['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP'], 4000).catch(() => {});
+
+    const dumpPaths = ['/data/local/tmp/window_dump.xml', '/sdcard/window_dump.xml'];
+    let xml = '';
+    let lastErr = '';
+    for (const dumpPath of dumpPaths) {
+      try {
+        await this.rawAdb(s, ['shell', 'uiautomator', 'dump', '--compressed', dumpPath], 12_000).catch(() =>
+          this.rawAdb(s, ['shell', 'uiautomator', 'dump', dumpPath], 12_000),
+        );
+        const candidate = await this.rawAdb(s, ['exec-out', 'cat', dumpPath], 10_000);
+        if (candidate.includes('<hierarchy')) {
+          xml = candidate;
+          break;
+        }
+        lastErr = candidate.trim().slice(0, 160);
+      } catch (e) {
+        lastErr = e instanceof Error ? e.message : String(e);
+      }
+    }
+    if (!xml.includes('<hierarchy')) {
+      throw new Error(`Could not dump Android UI accessibility tree${lastErr ? `: ${lastErr}` : '.'}`);
+    }
     return parseUiDumpXml(xml, maxElements);
   }
 
   async screenshot(serial?: string): Promise<{ mimeType: string; dataBase64: string }> {
-    const rawPng = await this.adbBuffer(['exec-out', 'screencap', '-p'], serial, 15_000);
+    const s = await this.ensureReady(serial);
+    await this.rawAdb(s, ['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP'], 4000).catch(() => {});
+    const rawPng = await this.adbBuffer(['exec-out', 'screencap', '-p'], s, 15_000);
+    if (!isValidPngBuffer(rawPng)) {
+      const preview = rawPng.subarray(0, 160).toString('utf8').replace(/\s+/g, ' ').trim();
+      throw new Error(
+        `Android screencap did not return a valid PNG image${preview ? ` (${preview})` : ' (screen may be locked or still initializing)'}.`,
+      );
+    }
+
     // Compress/downscale via ffmpeg if installed (cuts ~1.5 MB PNG -> ~50 KB JPEG for fast vision LLM use).
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'smdb-shot-'));
     try {

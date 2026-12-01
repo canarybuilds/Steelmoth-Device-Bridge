@@ -86,6 +86,8 @@ Optional installer flags:
 | `--usb` | Use Profile B (wiped spare physical Android phone over USB ADB) instead of the KVM emulator |
 | `--dir <path>` | Install directory (default: `$HOME/steelmoth-device-bridge`) |
 | `--port <port>` | Gateway HTTP port (default: `8095`) |
+| `--tailscale` | Expose privately on your tailnet via Tailscale Serve (`https://<machine>.<tailnet>.ts.net:8095`, enabled automatically when Tailscale is signed in) |
+| `--no-tailscale` | Keep loopback-only (`127.0.0.1`) even if Tailscale is active |
 
 ### Manual Setup (From Source)
 
@@ -124,10 +126,11 @@ Settings live in `chmod 600 .env` (created by `./scripts/init-env.sh`). See [.en
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DEVICE_BRIDGE_PORT` | `8095` | HTTP listening port for `/mcp`, `/viewer`, `/health`, and `/plugin.json` |
-| `DEVICE_BRIDGE_HOST_BIND` | `127.0.0.1` | Host interface binding (`127.0.0.1` for local, `0.0.0.0` for LAN/Tailscale) |
+| `DEVICE_BRIDGE_HOST_BIND` | `127.0.0.1` | Host interface binding (`127.0.0.1` local; exposed on tailnet via `scripts/tailscale-serve.sh`) |
+| `DEVICE_BRIDGE_PUBLIC_URL` | *(auto via Tailscale)* | Tailnet URL advertised to Steelmoth for remote Live Viewer access (e.g. `https://server.tailnet.ts.net:8095`) |
 | `DEVICE_BRIDGE_SHARED_SECRET` | *(generated)* | Default Bearer token for MCP and Live Viewer authentication |
 | `DEVICE_BRIDGE_TOKENS` | *(empty)* | Optional per-device token map (`tokenA=emulator-5554,tokenB=emulator-5556`) |
-| `ANDROID_SERIAL` | `172.31.240.10:5555` | Default ADB target serial when not overridden by a per-device token |
+| `ANDROID_SERIAL` | `android-emulator:5555` | Default ADB target serial when not overridden by a per-device token |
 | `DEVICE_PACKAGE_ALLOWLIST` | *(empty)* | Optional comma-separated package allowlist (restricts `device_open_app` to only listed packages) |
 | `ANDROID_EMULATOR_IMAGE` | `budtmo/docker-android:emulator_14.0` | Docker image for Profile A emulator |
 | `EMULATOR_DEVICE` | `Samsung Galaxy S10` | Android AVD device profile |

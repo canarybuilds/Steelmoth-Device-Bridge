@@ -1,18 +1,25 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  AdbDeviceDriver,
+  extractForegroundPackage,
+  isNetworkAdbSerial,
+  parseAdbDevices,
+} from '../dist/adb-driver.js';
+import {
   authorizeToken,
   checkPackageAllowed,
   DEVICE_MCP_TOOLS,
   parseUiDumpXml,
   validatePublicDeviceUrl,
+  ViewerSessionManager,
 } from '../dist/policy-core.js';
 import { createDeviceBridgeServer } from '../dist/server.js';
 
 const OWNER_SECRET = 'c'.repeat(48);
 const AGENT_B_TOKEN = 'd'.repeat(48);
 
-function createMockDriver() {
+function createMockDriver(overrides = {}) {
   const calls = [];
   return {
     calls,
@@ -20,12 +27,13 @@ function createMockDriver() {
       backend: 'android-adb',
       status: async (serial) => ({
         platform: 'android',
-        serial: serial || 'emulator-5554',
+        serial: serial || 'android-emulator:5555',
         model: 'Steelmoth AOSP Emulator',
         osVersion: '14',
         width: 1080,
         height: 1920,
         connected: true,
+        booting: false,
       }),
       listApps: async () => ['com.example.shop', 'com.android.vending', 'com.google.android.apps.walletnfcrel', 'org.mozilla.firefox'],
       getUiTree: async () => [
@@ -40,11 +48,12 @@ function createMockDriver() {
       clearInput: async (serial) => { calls.push({ op: 'clear', serial }); },
       openApp: async (pkg, serial) => { calls.push({ op: 'openApp', pkg, serial }); },
       openUrl: async (url, serial) => { calls.push({ op: 'openUrl', url, serial }); },
+      ...overrides,
     },
   };
 }
 
-describe('Steelmoth Device Bridge — security policy & MCP gateway', () => {
+describe('Steelmoth Device Bridge — security policy, ADB driver & MCP gateway', () => {
   it('exposes exactly 12 curated tools with zero adb shell / apk install primitives', () => {
     assert.equal(DEVICE_MCP_TOOLS.length, 12);
     const names = new Set(DEVICE_MCP_TOOLS.map((t) => t.name));
@@ -65,7 +74,7 @@ describe('Steelmoth Device Bridge — security policy & MCP gateway', () => {
     assert.equal(validatePublicDeviceUrl('https://example.com/status').ok, true);
     assert.equal(validatePublicDeviceUrl('http://example.com').ok, false);
     assert.equal(validatePublicDeviceUrl('https://192.168.1.1/admin').ok, false);
-    assert.equal(validatePublicDeviceUrl('https://100.83.97.56:8090').ok, false);
+    assert.equal(validatePublicDeviceUrl('https://100.80.10.2:8090').ok, false);
     assert.equal(validatePublicDeviceUrl('https://nas.local').ok, false);
     assert.equal(validatePublicDeviceUrl('file:///etc/passwd').ok, false);
   });
@@ -79,7 +88,69 @@ describe('Steelmoth Device Bridge — security policy & MCP gateway', () => {
     assert.deepEqual(els[0].center, [300, 460]);
   });
 
-  it('scopes per-device tokens cleanly', () => {
+  it('truthfully reports disconnected/booting ADB states and auto-connects network ADB serials', async () => {
+    assert.equal(isNetworkAdbSerial('android-emulator:5555'), true);
+    assert.equal(isNetworkAdbSerial('172.20.0.2:5555'), true);
+    assert.equal(isNetworkAdbSerial('emulator-5554'), false);
+    assert.equal(isNetworkAdbSerial('R58M12345AB'), false);
+
+    const parsed = parseAdbDevices('List of devices attached\n* daemon started *\nandroid-emulator:5555\tdevice product:sdk\nR58M\tunauthorized\n');
+    assert.deepEqual(parsed, [
+      { serial: 'android-emulator:5555', state: 'device' },
+      { serial: 'R58M', state: 'unauthorized' },
+    ]);
+    assert.equal(
+      extractForegroundPackage('  mCurrentFocus=Window{123 u0 com.google.android.apps.nexuslauncher/com.android.launcher3.Launcher}'),
+      'com.google.android.apps.nexuslauncher',
+    );
+
+    // Case 1: ADB cannot reach android-emulator:5555 -> connected MUST be false (never fake 1080x1920!)
+    let connected = false;
+    let bootDone = false;
+    const cmds = [];
+    const fakeExec = async (_bin, args) => {
+      cmds.push(args.join(' '));
+      if (args[0] === 'devices') {
+        return { stdout: connected ? 'List of devices attached\nandroid-emulator:5555\tdevice\n' : 'List of devices attached\n', stderr: '' };
+      }
+      if (args[0] === 'connect' && args[1] === 'android-emulator:5555') {
+        return { stdout: connected ? 'connected to android-emulator:5555' : 'failed to connect', stderr: '' };
+      }
+      if (args.includes('sys.boot_completed')) {
+        return { stdout: bootDone ? '1\n' : '\n', stderr: '' };
+      }
+      if (args.includes('ro.product.model')) return { stdout: 'Pixel_Emulator\n', stderr: '' };
+      if (args.includes('ro.build.version.release')) return { stdout: '14\n', stderr: '' };
+      if (args.includes('wm')) return { stdout: 'Physical size: 1440x3040\n', stderr: '' };
+      if (args.includes('dumpsys')) return { stdout: 'mCurrentFocus=Window{1 u0 org.mozilla.firefox/org.mozilla.firefox.App}\n', stderr: '' };
+      return { stdout: '', stderr: '' };
+    };
+
+    const adbDriver = new AdbDeviceDriver({ defaultSerial: 'android-emulator:5555', execFn: fakeExec });
+    const offlineSt = await adbDriver.status();
+    assert.equal(offlineSt.connected, false);
+    assert.equal(offlineSt.width, 0);
+    assert.ok(cmds.includes('connect android-emulator:5555'));
+
+    // Case 2: Connected to ADB, Android still booting -> connected: false, booting: true
+    connected = true;
+    bootDone = false;
+    const bootingSt = await adbDriver.status();
+    assert.equal(bootingSt.connected, false);
+    assert.equal(bootingSt.booting, true);
+
+    // Case 3: Fully booted -> connected: true with real dimensions & active app
+    bootDone = true;
+    const readySt = await adbDriver.status();
+    assert.equal(readySt.connected, true);
+    assert.equal(readySt.booting, false);
+    assert.equal(readySt.model, 'Pixel_Emulator');
+    assert.equal(readySt.width, 1440);
+    assert.equal(readySt.height, 3040);
+    assert.equal(readySt.activeApp, 'org.mozilla.firefox');
+  });
+
+  it('scopes per-device tokens and single-use viewer launch tickets cleanly', () => {
     const cfg = { sharedSecret: OWNER_SECRET, deviceTokens: { [AGENT_B_TOKEN]: 'emulator-5556' }, defaultDevice: 'emulator-5554' };
     const owner = authorizeToken(`Bearer ${OWNER_SECRET}`, cfg);
     assert.equal(owner.ok, true);
@@ -88,12 +159,34 @@ describe('Steelmoth Device Bridge — security policy & MCP gateway', () => {
     const scoped = authorizeToken(`Bearer ${AGENT_B_TOKEN}`, cfg);
     assert.equal(scoped.ok, true);
     if (scoped.ok) { assert.equal(scoped.deviceSerial, 'emulator-5556'); assert.equal(scoped.isOwner, false); }
+
+    const mgr = new ViewerSessionManager({ ticketTtlMs: 5000, sessionTtlMs: 60_000 });
+    const { ticket } = mgr.issueTicket('emulator-5554', 1000);
+    const ex1 = mgr.exchangeTicket(ticket, 2000);
+    assert.equal(ex1.ok, true);
+    // Single-use: second exchange of same ticket MUST fail
+    assert.equal(mgr.exchangeTicket(ticket, 2001).ok, false);
+    if (ex1.ok) {
+      assert.equal(mgr.authorizeViewerBearer(`Bearer ${ex1.viewerToken}`, 3000).ok, true);
+      assert.equal(mgr.authorizeViewerBearer(`Bearer ${ex1.viewerToken}`, 70_000).ok, false);
+    }
   });
 
-  it('enforces Human Takeover Lock across all agent MCP calls and returns multimodal screenshots', async () => {
-    const { driver, calls } = createMockDriver();
+  it('enforces Human Takeover Lock, exposes Tailscale publicUrl, exchanges viewer tickets, and returns clean MCP errors instead of HTTP 500', async () => {
+    let failScreenshot = false;
+    const { driver, calls } = createMockDriver({
+      screenshot: async () => {
+        if (failScreenshot) throw new Error('Android emulator is still booting up.');
+        return { mimeType: 'image/png', dataBase64: 'iVBORw0KGgo=' };
+      },
+    });
     const { server } = createDeviceBridgeServer({
-      config: { sharedSecret: OWNER_SECRET, deviceTokens: { [AGENT_B_TOKEN]: 'emulator-5556' }, defaultDevice: 'emulator-5554' },
+      config: {
+        sharedSecret: OWNER_SECRET,
+        deviceTokens: { [AGENT_B_TOKEN]: 'emulator-5556' },
+        defaultDevice: 'emulator-5554',
+        publicUrl: 'https://bridge.tailnet.ts.net:8095/',
+      },
       driver,
     });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -102,13 +195,51 @@ describe('Steelmoth Device Bridge — security policy & MCP gateway', () => {
     const agentBHeaders = { Authorization: `Bearer ${AGENT_B_TOKEN}`, 'Content-Type': 'application/json' };
 
     try {
-      // Manifest + Viewer + Health
+      // Manifest + Viewer + Health advertise normalized Tailscale publicUrl
       const manifest = await (await fetch(`${base}/plugin.json`)).json();
       assert.equal(manifest.id, 'steelmoth-device-bridge');
+      assert.equal(manifest.publicUrl, 'https://bridge.tailnet.ts.net:8095');
       assert.equal(manifest.capabilities.liveViewer, '/viewer');
       const health = await (await fetch(`${base}/health`, { headers: { Authorization: `Bearer ${OWNER_SECRET}` } })).json();
       assert.equal(health.service, 'steelmoth-device-bridge');
       assert.equal(health.deviceConnected, true);
+      assert.equal(health.publicUrl, 'https://bridge.tailnet.ts.net:8095');
+      assert.equal(health.viewerUrl, 'https://bridge.tailnet.ts.net:8095/viewer');
+
+      // Single-use viewer ticket mint + exchange works for viewer endpoints, never for /mcp
+      const ticketRes = await (await fetch(`${base}/viewer/ticket`, { method: 'POST', headers: ownerHeaders })).json();
+      assert.equal(ticketRes.ok, true);
+      assert.match(ticketRes.viewerUrl, /^https:\/\/bridge\.tailnet\.ts\.net:8095\/viewer#ticket=vt_/);
+      const exRes = await (await fetch(`${base}/viewer/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ticket: ticketRes.ticket }),
+      })).json();
+      assert.equal(exRes.ok, true);
+      const frameRes = await fetch(`${base}/viewer/frame`, {
+        headers: { Authorization: `Bearer ${exRes.viewerToken}` },
+      });
+      assert.equal(frameRes.status, 200);
+      // Viewer session token MUST NOT grant MCP tool access
+      const mcpWithViewerTok = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${exRes.viewerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/list', params: {} }),
+      });
+      assert.equal(mcpWithViewerTok.status, 401);
+
+      // Driver errors inside tools/call return HTTP 200 JSON-RPC isError:true (never HTTP 500!)
+      failScreenshot = true;
+      const errShotHttp = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: ownerHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'device_screenshot', arguments: {} } }),
+      });
+      assert.equal(errShotHttp.status, 200);
+      const errShotJson = await errShotHttp.json();
+      assert.equal(errShotJson.result.isError, true);
+      assert.match(errShotJson.result.content[0].text, /still booting up/i);
+      failScreenshot = false;
 
       // MCP list apps filters blocked Play Store & Wallet
       const appsRes = await (await fetch(`${base}/mcp`, {

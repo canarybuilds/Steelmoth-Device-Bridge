@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 
-export const DEVICE_BRIDGE_VERSION = '0.1.0';
+export const DEVICE_BRIDGE_VERSION = '0.1.1';
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
 
 /** High-risk packages blocked by default so agents cannot install apps, pay, or tamper with OS settings. */
@@ -192,7 +192,23 @@ export const DEVICE_MCP_TOOLS: readonly DeviceMcpToolDef[] = [
   },
 ];
 
-export function buildDevicePluginManifest() {
+export function normalizePublicBridgeUrl(raw: string | undefined): string | undefined {
+  const s = String(raw ?? '').trim();
+  if (!s || s.length > 400) return undefined;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined;
+    if (u.username || u.password) return undefined;
+    u.hash = '';
+    u.search = '';
+    return `${u.origin}${u.pathname}`.replace(/\/+$/, '');
+  } catch {
+    return undefined;
+  }
+}
+
+export function buildDevicePluginManifest(opts?: { publicUrl?: string }) {
+  const publicUrl = normalizePublicBridgeUrl(opts?.publicUrl);
   return {
     schemaVersion: 1,
     id: 'steelmoth-device-bridge',
@@ -202,6 +218,7 @@ export function buildDevicePluginManifest() {
     category: 'devices',
     license: 'Apache-2.0',
     repoUrl: 'https://github.com/canarybuilds/Steelmoth-Device-Bridge',
+    ...(publicUrl ? { publicUrl } : {}),
     capabilities: {
       mcp: '/mcp',
       liveViewer: '/viewer',
@@ -214,6 +231,69 @@ export function buildDevicePluginManifest() {
       tier: t.annotations.alwaysAsk ? 'always_ask' : t.annotations.readOnlyHint ? 'read' : 'write',
     })),
   };
+}
+
+export class ViewerSessionManager {
+  private readonly tickets = new Map<string, { deviceSerial: string; expiresAt: number }>();
+  private readonly sessions = new Map<string, { deviceSerial: string; expiresAt: number }>();
+  private readonly ticketTtlMs: number;
+  private readonly sessionTtlMs: number;
+
+  constructor(opts: { ticketTtlMs?: number; sessionTtlMs?: number } = {}) {
+    this.ticketTtlMs = opts.ticketTtlMs ?? 60_000;
+    this.sessionTtlMs = opts.sessionTtlMs ?? 12 * 3600_000;
+  }
+
+  private prune(nowMs: number): void {
+    for (const [k, v] of this.tickets) {
+      if (v.expiresAt <= nowMs) this.tickets.delete(k);
+    }
+    for (const [k, v] of this.sessions) {
+      if (v.expiresAt <= nowMs) this.sessions.delete(k);
+    }
+  }
+
+  issueTicket(deviceSerial = '', nowMs = Date.now()): { ticket: string; expiresInSec: number } {
+    this.prune(nowMs);
+    if (this.tickets.size >= 128) {
+      const oldest = this.tickets.keys().next().value;
+      if (oldest) this.tickets.delete(oldest);
+    }
+    const ticket = `vt_${crypto.randomBytes(24).toString('hex')}`;
+    this.tickets.set(ticket, { deviceSerial, expiresAt: nowMs + this.ticketTtlMs });
+    return { ticket, expiresInSec: Math.round(this.ticketTtlMs / 1000) };
+  }
+
+  exchangeTicket(ticket: string, nowMs = Date.now()): { ok: true; viewerToken: string; expiresInSec: number } | { ok: false } {
+    this.prune(nowMs);
+    const clean = String(ticket ?? '').trim();
+    if (!clean) return { ok: false };
+    const entry = this.tickets.get(clean);
+    if (!entry) return { ok: false };
+    this.tickets.delete(clean); // Strictly single-use
+    if (entry.expiresAt <= nowMs) return { ok: false };
+    if (this.sessions.size >= 128) {
+      const oldest = this.sessions.keys().next().value;
+      if (oldest) this.sessions.delete(oldest);
+    }
+    const viewerToken = `vs_${crypto.randomBytes(24).toString('hex')}`;
+    this.sessions.set(viewerToken, { deviceSerial: entry.deviceSerial, expiresAt: nowMs + this.sessionTtlMs });
+    return { ok: true, viewerToken, expiresInSec: Math.round(this.sessionTtlMs / 1000) };
+  }
+
+  authorizeViewerBearer(authHeader: string | undefined, nowMs = Date.now()): { ok: true; deviceSerial: string; isOwner: true } | { ok: false } {
+    this.prune(nowMs);
+    if (!authHeader) return { ok: false };
+    const m = authHeader.trim().match(/^Bearer\s+(vs_[a-f0-9]{48})$/i);
+    if (!m) return { ok: false };
+    const presented = m[1];
+    for (const [tok, meta] of this.sessions) {
+      if (timingSafeEqualStr(presented, tok) && meta.expiresAt > nowMs) {
+        return { ok: true, deviceSerial: meta.deviceSerial, isOwner: true };
+      }
+    }
+    return { ok: false };
+  }
 }
 
 export function timingSafeEqualStr(a: string, b: string): boolean {

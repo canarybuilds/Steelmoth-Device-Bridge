@@ -1,10 +1,11 @@
 # Steelmoth Device Bridge — Default Isolated Android Emulator Stack (Profile A)
 #
 # Security design:
-#   - Android emulator runs on a dedicated Docker subnet (172.31.240.0/24)
-#   - scripts/firewall-init.sh drops all outbound RFC1918 LAN, Tailscale CGNAT (100.64.0.0/10),
-#     link-local metadata (169.254.0.0/16), and IPv6 traffic from the emulator container
-#   - Gateway binds 127.0.0.1:8095 by default (set DEVICE_BRIDGE_BIND=0.0.0.0 for Tailscale/LAN)
+#   - Android emulator runs on an isolated IPv4-only Docker bridge network (device_net)
+#   - scripts/firewall-init.sh inspects device_net's subnet and drops all outbound RFC1918 LAN,
+#     Tailscale CGNAT (100.64.0.0/10), link-local metadata (169.254.0.0/16), and loopback traffic
+#   - Gateway binds 127.0.0.1:8095 by default and is exposed privately on your tailnet via
+#     Tailscale Serve (https://<machine>.<tailnet>.ts.net:8095)
 #   - Zero ADB ports are published to the host network
 
 services:
@@ -16,10 +17,9 @@ services:
     environment:
       EMULATOR_DEVICE: ${EMULATOR_DEVICE:-Samsung Galaxy S10}
       WEB_VNC: "false"
-      DATAPARTITION: ${EMULATOR_DATA_MB:-4096}m
+      EMULATOR_DATA_PARTITION: ${EMULATOR_DATA_MB:-4096}m
     networks:
-      device_net:
-        ipv4_address: 172.31.240.10
+      - device_net
     volumes:
       - emulator_data:/home/androidusr
 
@@ -35,21 +35,17 @@ services:
     environment:
       DEVICE_BRIDGE_PORT: ${DEVICE_BRIDGE_PORT:-8095}
       DEVICE_BRIDGE_BIND: 0.0.0.0
-      ANDROID_SERIAL: ${ANDROID_SERIAL:-172.31.240.10:5555}
+      ANDROID_SERIAL: ${ANDROID_SERIAL:-android-emulator:5555}
+      DEVICE_BRIDGE_PUBLIC_URL: ${DEVICE_BRIDGE_PUBLIC_URL:-}
     ports:
       - "${DEVICE_BRIDGE_HOST_BIND:-127.0.0.1}:${DEVICE_BRIDGE_PORT:-8095}:${DEVICE_BRIDGE_PORT:-8095}"
     networks:
       - device_net
-    entrypoint: ["/bin/sh", "-lc", "adb connect \"$ANDROID_SERIAL\" || true; exec node dist/index.js"]
 
 networks:
   device_net:
     driver: bridge
     enable_ipv6: false
-    ipam:
-      config:
-        - subnet: 172.31.240.0/24
-          gateway: 172.31.240.1
 
 volumes:
   emulator_data:
