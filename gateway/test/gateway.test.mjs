@@ -3,13 +3,16 @@ import { describe, it } from 'node:test';
 import {
   AdbDeviceDriver,
   extractForegroundPackage,
+  hasFlagSecureWindow,
   isNetworkAdbSerial,
+  normalizePngBuffer,
   parseAdbDevices,
 } from '../dist/adb-driver.js';
 import {
   authorizeToken,
   checkPackageAllowed,
   DEVICE_MCP_TOOLS,
+  extractUiHierarchyXml,
   parseUiDumpXml,
   validatePublicDeviceUrl,
   ViewerSessionManager,
@@ -290,6 +293,128 @@ describe('Steelmoth Device Bridge — security policy, ADB driver & MCP gateway'
         body: JSON.stringify({ active: false }),
       });
       assert.equal(unauthorizedUnlock.status, 403);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('handles real binary PNGs, CRLF-mangled PNGs, uiautomator /dev/tty chatter, multi-transport -s <serial>, and FLAG_SECURE with zero HTTP 500s', async () => {
+    // Minimal valid 1x1 PNG (> 64 bytes with tEXt padding)
+    const validPng = Buffer.concat([
+      Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex'),
+      Buffer.alloc(48, 0x41),
+      Buffer.from('0000000049454e44ae426082', 'hex'),
+    ]);
+    // Simulate legacy ADB PTY CRLF mangling (\r\n -> \r\r\n)
+    const mangledPng = Buffer.concat([
+      Buffer.from('89504e470d0d0a1a0d0a', 'hex'),
+      validPng.subarray(8),
+    ]);
+    const repaired = normalizePngBuffer(mangledPng);
+    assert.deepEqual(repaired.subarray(0, 8), Buffer.from('89504e470d0a1a0a', 'hex'));
+
+    const noisyDump = `WARNING: linker: unsupported flags\n<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node text="Continue" content-desc="" resource-id="com.app:id/next" class="android.widget.Button" clickable="true" bounds="[80,900][1000,1040]" /></hierarchy>UI hierchary dumped to: /dev/tty\n`;
+    const extracted = extractUiHierarchyXml(noisyDump);
+    assert.ok(extracted && extracted.startsWith('<hierarchy') && extracted.endsWith('</hierarchy>'));
+    const parsedUi = parseUiDumpXml(noisyDump, 20);
+    assert.equal(parsedUi.length, 1);
+    assert.equal(parsedUi[0].text, 'Continue');
+    assert.equal(hasFlagSecureWindow('Window #1 Window{abc u0 com.bank.app}: mAttrs={(0,0) flags=FLAG_SECURE}'), true);
+
+    let flagSecure = false;
+    const seenArgs = [];
+    const adbDriver = new AdbDeviceDriver({
+      defaultSerial: 'emulator-5556',
+      execFn: async (_bin, args, opts) => {
+        seenArgs.push({ args, encoding: opts?.encoding });
+        if (args[0] === 'devices') {
+          return {
+            stdout: 'List of devices attached\nemulator-5554\tdevice\nemulator-5556\tdevice\n',
+            stderr: '',
+          };
+        }
+        // Must ALWAYS pass -s emulator-5556 when multiple devices exist!
+        assert.equal(args[0], '-s');
+        assert.equal(args[1], 'emulator-5556');
+        const sub = args.slice(2).join(' ');
+        if (sub === 'shell getprop sys.boot_completed') return { stdout: '1\n', stderr: '' };
+        if (sub.startsWith('shell input keyevent KEYCODE_WAKEUP')) return { stdout: '', stderr: '' };
+        if (sub === 'exec-out screencap -p') {
+          assert.equal(opts?.encoding, 'buffer');
+          if (flagSecure) return { stdout: Buffer.alloc(0), stderr: 'screencap failed: secure layer' };
+          return { stdout: mangledPng, stderr: '' };
+        }
+        if (sub.startsWith('shell screencap -p ')) {
+          if (flagSecure) throw new Error('screencap error on secure display');
+          return { stdout: '', stderr: '' };
+        }
+        if (sub.startsWith('exec-out uiautomator dump')) {
+          if (flagSecure) return { stdout: 'ERROR: null root node returned by UiTestAutomationBridge.\n', stderr: '' };
+          return { stdout: noisyDump, stderr: '' };
+        }
+        if (sub.startsWith('shell uiautomator dump')) {
+          if (flagSecure) throw new Error('ERROR: null root node');
+          return { stdout: '', stderr: '' };
+        }
+        if (sub === 'shell dumpsys window windows') {
+          return { stdout: flagSecure ? 'Window{1 u0 com.bank/Main} isSecure=true flags=FLAG_SECURE\n' : 'Window{1 u0 com.app/Main}\n', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    const { server } = createDeviceBridgeServer({
+      config: { sharedSecret: OWNER_SECRET, defaultDevice: 'emulator-5556' },
+      driver: adbDriver,
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const headers = { Authorization: `Bearer ${OWNER_SECRET}`, 'Content-Type': 'application/json' };
+    try {
+      const shotRes = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 21, method: 'tools/call', params: { name: 'device_screenshot', arguments: {} } }),
+      });
+      assert.equal(shotRes.status, 200);
+      const shotBody = await shotRes.json();
+      assert.equal(shotBody.result.isError, undefined);
+      assert.ok(['image/png', 'image/jpeg'].includes(shotBody.result.content[1].mimeType));
+      assert.ok(shotBody.result.content[1].data.length > 20);
+
+      const uiRes = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 22, method: 'tools/call', params: { name: 'device_get_ui_tree', arguments: {} } }),
+      });
+      assert.equal(uiRes.status, 200);
+      const uiBody = await uiRes.json();
+      assert.equal(uiBody.result.isError, undefined);
+      const uiParsed = JSON.parse(uiBody.result.content[0].text);
+      assert.equal(uiParsed.count, 1);
+      assert.equal(uiParsed.elements[0].text, 'Continue');
+
+      // FLAG_SECURE active -> structured HTTP 200 MCP isError:true with clear explanation, NEVER HTTP 500!
+      flagSecure = true;
+      const secShotRes = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 23, method: 'tools/call', params: { name: 'device_screenshot', arguments: {} } }),
+      });
+      assert.equal(secShotRes.status, 200);
+      const secShotJson = await secShotRes.json();
+      assert.equal(secShotJson.result.isError, true);
+      assert.match(secShotJson.result.content[0].text, /FLAG_SECURE/);
+
+      const secUiRes = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 24, method: 'tools/call', params: { name: 'device_get_ui_tree', arguments: {} } }),
+      });
+      assert.equal(secUiRes.status, 200);
+      const secUiJson = await secUiRes.json();
+      assert.equal(secUiJson.result.isError, true);
+      assert.match(secUiJson.result.content[0].text, /FLAG_SECURE/);
     } finally {
       server.close();
     }

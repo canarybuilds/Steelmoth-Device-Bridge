@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 
-export const DEVICE_BRIDGE_VERSION = '0.1.1';
+export const DEVICE_BRIDGE_VERSION = '0.1.2';
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
 
 /** High-risk packages blocked by default so agents cannot install apps, pay, or tamper with OS settings. */
@@ -404,10 +404,31 @@ export interface CompactUiElement {
 }
 
 /**
+ * Extract the `<hierarchy ...>...</hierarchy>` XML block from `uiautomator dump` output,
+ * stripping leading/trailing status chatter (such as `"UI hierchary dumped to: /dev/tty"`).
+ */
+export function extractUiHierarchyXml(raw: string): string | null {
+  const s = String(raw ?? '');
+  const start = s.indexOf('<hierarchy');
+  if (start < 0) return null;
+  const endTag = '</hierarchy>';
+  const end = s.lastIndexOf(endTag);
+  if (end > start) {
+    return s.slice(start, end + endTag.length);
+  }
+  const selfClose = s.indexOf('/>', start);
+  if (selfClose > start) {
+    return s.slice(start, selfClose + 2);
+  }
+  return s.slice(start);
+}
+
+/**
  * Parse Android uiautomator XML dump into a compact indexed element list for low-token LLM consumption.
  * Filters out empty non-interactive layout containers.
  */
 export function parseUiDumpXml(xml: string, maxElements = 80): CompactUiElement[] {
+  const cleanXml = extractUiHierarchyXml(xml) ?? xml;
   const cap = Math.max(1, Math.min(200, Math.round(maxElements || 80)));
   const out: CompactUiElement[] = [];
   const nodeRe = /<node\b([^>]+?)\/?>/g;
@@ -418,7 +439,7 @@ export function parseUiDumpXml(xml: string, maxElements = 80): CompactUiElement[
     return hit ? hit[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>') : '';
   };
 
-  while ((m = nodeRe.exec(xml)) !== null) {
+  while ((m = nodeRe.exec(cleanXml)) !== null) {
     if (out.length >= cap) break;
     const attrs = m[1];
     const boundsStr = attr(attrs, 'bounds');

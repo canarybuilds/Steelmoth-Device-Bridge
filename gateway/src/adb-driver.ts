@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { parseUiDumpXml, type CompactUiElement } from './policy-core.js';
+import { extractUiHierarchyXml, parseUiDumpXml, type CompactUiElement } from './policy-core.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -71,6 +71,40 @@ export function extractForegroundPackage(dumpsysText: string): string | undefine
     String(dumpsysText ?? ''),
   );
   return m?.[1] || undefined;
+}
+
+/** Detect whether the current foreground Android window sets FLAG_SECURE (`isSecure=true` / `FLAG_SECURE`). */
+export function hasFlagSecureWindow(dumpsysText: string): boolean {
+  const txt = String(dumpsysText ?? '');
+  if (!txt) return false;
+  if (/\bisSecure=true\b/i.test(txt)) return true;
+  // Look for FLAG_SECURE on the focused/visible app window entry
+  return /\bFLAG_SECURE\b/.test(txt);
+}
+
+/** Repair CRLF-mangled PNG streams (`\r\r\n` -> `\r\n`) produced by legacy/PTY ADB transports. */
+export function normalizePngBuffer(buf: Buffer): Buffer {
+  if (
+    buf.length > 16 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0d &&
+    buf[6] === 0x0a &&
+    buf[7] === 0x1a
+  ) {
+    const out: number[] = [];
+    for (let i = 0; i < buf.length; i++) {
+      if (buf[i] === 0x0d && i + 1 < buf.length && buf[i + 1] === 0x0a) {
+        continue;
+      }
+      out.push(buf[i]);
+    }
+    return Buffer.from(out);
+  }
+  return buf;
 }
 
 function isValidPngBuffer(buf: Buffer): boolean {
@@ -217,7 +251,7 @@ export class AdbDeviceDriver implements DeviceDriver {
     const { stdout } = await this.execFn(this.adbBin, ['-s', targetSerial, ...args], {
       timeout,
       encoding: 'buffer',
-      maxBuffer: 16 * 1024 * 1024,
+      maxBuffer: 24 * 1024 * 1024,
     });
     return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
   }
@@ -227,30 +261,47 @@ export class AdbDeviceDriver implements DeviceDriver {
     return msg.includes('not found') || msg.includes('device offline') || msg.includes('closed') || msg.includes('protocol fault');
   }
 
-  private async adb(args: string[], serial?: string, timeout = 15_000): Promise<string> {
-    const s = await this.ensureReady(serial);
+  private async runTextOnSerial(targetSerial: string, args: string[], timeout = 15_000): Promise<string> {
     try {
-      return await this.rawAdb(s, args, timeout);
+      return await this.rawAdb(targetSerial, args, timeout);
     } catch (err) {
-      if (isNetworkAdbSerial(s) && this.isTransientDisconnectError(err)) {
-        await this.connectNetworkTarget(s, true);
-        return this.rawAdb(s, args, timeout);
+      if (isNetworkAdbSerial(targetSerial) && this.isTransientDisconnectError(err)) {
+        await this.connectNetworkTarget(targetSerial, true);
+        return this.rawAdb(targetSerial, args, timeout);
       }
       throw err;
     }
   }
 
-  private async adbBuffer(args: string[], serial?: string, timeout = 15_000): Promise<Buffer> {
-    const s = await this.ensureReady(serial);
+  private async runBufferOnSerial(targetSerial: string, args: string[], timeout = 15_000): Promise<Buffer> {
     try {
-      return await this.rawAdbBuffer(s, args, timeout);
+      return await this.rawAdbBuffer(targetSerial, args, timeout);
     } catch (err) {
-      if (isNetworkAdbSerial(s) && this.isTransientDisconnectError(err)) {
-        await this.connectNetworkTarget(s, true);
-        return this.rawAdbBuffer(s, args, timeout);
+      if (isNetworkAdbSerial(targetSerial) && this.isTransientDisconnectError(err)) {
+        await this.connectNetworkTarget(targetSerial, true);
+        return this.rawAdbBuffer(targetSerial, args, timeout);
       }
       throw err;
     }
+  }
+
+  private async isFlagSecureActive(targetSerial: string): Promise<boolean> {
+    try {
+      const win = await this.rawAdb(targetSerial, ['shell', 'dumpsys', 'window', 'windows'], 5000);
+      return hasFlagSecureWindow(win);
+    } catch {
+      return false;
+    }
+  }
+
+  private async adb(args: string[], serial?: string, timeout = 15_000): Promise<string> {
+    const s = await this.ensureReady(serial);
+    return this.runTextOnSerial(s, args, timeout);
+  }
+
+  private async adbBuffer(args: string[], serial?: string, timeout = 15_000): Promise<Buffer> {
+    const s = await this.ensureReady(serial);
+    return this.runBufferOnSerial(s, args, timeout);
   }
 
   async status(serial?: string): Promise<DeviceInfo> {
@@ -373,25 +424,47 @@ export class AdbDeviceDriver implements DeviceDriver {
     const s = await this.ensureReady(serial);
     await this.rawAdb(s, ['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP'], 4000).catch(() => {});
 
-    const dumpPaths = ['/data/local/tmp/window_dump.xml', '/sdcard/window_dump.xml'];
-    let xml = '';
+    let xml: string | null = null;
     let lastErr = '';
-    for (const dumpPath of dumpPaths) {
-      try {
-        await this.rawAdb(s, ['shell', 'uiautomator', 'dump', '--compressed', dumpPath], 12_000).catch(() =>
-          this.rawAdb(s, ['shell', 'uiautomator', 'dump', dumpPath], 12_000),
-        );
-        const candidate = await this.rawAdb(s, ['exec-out', 'cat', dumpPath], 10_000);
-        if (candidate.includes('<hierarchy')) {
-          xml = candidate;
-          break;
+
+    // 1. Prefer direct /dev/tty stream (avoids /sdcard read-only or scoped-storage permission failures)
+    try {
+      const ttyRaw = await this.runTextOnSerial(s, ['exec-out', 'uiautomator', 'dump', '--compressed', '/dev/tty'], 12_000)
+        .catch(() => this.runTextOnSerial(s, ['exec-out', 'uiautomator', 'dump', '/dev/tty'], 12_000));
+      xml = extractUiHierarchyXml(ttyRaw);
+      if (!xml && ttyRaw.trim()) lastErr = ttyRaw.trim().slice(0, 160);
+    } catch (e) {
+      lastErr = e instanceof Error ? e.message : String(e);
+    }
+
+    // 2. Fallback to /data/local/tmp and /sdcard dump files
+    if (!xml) {
+      const dumpPaths = ['/data/local/tmp/window_dump.xml', '/sdcard/window_dump.xml'];
+      for (const dumpPath of dumpPaths) {
+        try {
+          await this.runTextOnSerial(s, ['shell', 'uiautomator', 'dump', '--compressed', dumpPath], 12_000).catch(() =>
+            this.runTextOnSerial(s, ['shell', 'uiautomator', 'dump', dumpPath], 12_000),
+          );
+          const candidate = await this.runTextOnSerial(s, ['exec-out', 'cat', dumpPath], 10_000);
+          await this.rawAdb(s, ['shell', 'rm', '-f', dumpPath], 3000).catch(() => {});
+          const extracted = extractUiHierarchyXml(candidate);
+          if (extracted) {
+            xml = extracted;
+            break;
+          }
+          if (candidate.trim()) lastErr = candidate.trim().slice(0, 160);
+        } catch (e) {
+          lastErr = e instanceof Error ? e.message : String(e);
         }
-        lastErr = candidate.trim().slice(0, 160);
-      } catch (e) {
-        lastErr = e instanceof Error ? e.message : String(e);
       }
     }
-    if (!xml.includes('<hierarchy')) {
+
+    if (!xml) {
+      if (await this.isFlagSecureActive(s)) {
+        throw new Error(
+          'Cannot inspect UI elements: the current Android window sets FLAG_SECURE (protected password, banking, or DRM screen). Ask the user to use Take Control in the Live Viewer.',
+        );
+      }
       throw new Error(`Could not dump Android UI accessibility tree${lastErr ? `: ${lastErr}` : '.'}`);
     }
     return parseUiDumpXml(xml, maxElements);
@@ -400,9 +473,35 @@ export class AdbDeviceDriver implements DeviceDriver {
   async screenshot(serial?: string): Promise<{ mimeType: string; dataBase64: string }> {
     const s = await this.ensureReady(serial);
     await this.rawAdb(s, ['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP'], 4000).catch(() => {});
-    const rawPng = await this.adbBuffer(['exec-out', 'screencap', '-p'], s, 15_000);
+
+    let rawPng: Buffer = Buffer.alloc(0);
+    let shotErrText = '';
+    try {
+      rawPng = normalizePngBuffer(await this.runBufferOnSerial(s, ['exec-out', 'screencap', '-p'], 15_000));
+    } catch (e) {
+      shotErrText = e instanceof Error ? e.message : String(e);
+    }
+
     if (!isValidPngBuffer(rawPng)) {
-      const preview = rawPng.subarray(0, 160).toString('utf8').replace(/\s+/g, ' ').trim();
+      // Fallback: capture to /data/local/tmp on devices where exec-out screencap fails or truncates
+      const tmpShotPath = '/data/local/tmp/smdb_shot.png';
+      try {
+        await this.runTextOnSerial(s, ['shell', 'screencap', '-p', tmpShotPath], 15_000);
+        rawPng = normalizePngBuffer(await this.runBufferOnSerial(s, ['exec-out', 'cat', tmpShotPath], 15_000));
+      } catch (e) {
+        if (!shotErrText) shotErrText = e instanceof Error ? e.message : String(e);
+      } finally {
+        await this.rawAdb(s, ['shell', 'rm', '-f', tmpShotPath], 3000).catch(() => {});
+      }
+    }
+
+    if (!isValidPngBuffer(rawPng)) {
+      if (await this.isFlagSecureActive(s)) {
+        throw new Error(
+          'Cannot capture screenshot: the current Android window sets FLAG_SECURE (protected password, banking, or DRM screen). Ask the user to view or interact via Take Control in the Live Viewer.',
+        );
+      }
+      const preview = rawPng.subarray(0, 160).toString('utf8').replace(/\s+/g, ' ').trim() || shotErrText.replace(/\s+/g, ' ').trim().slice(0, 160);
       throw new Error(
         `Android screencap did not return a valid PNG image${preview ? ` (${preview})` : ' (screen may be locked or still initializing)'}.`,
       );

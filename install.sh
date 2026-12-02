@@ -22,6 +22,7 @@ REPO_URL="${STEELMOTH_DEVICE_BRIDGE_URL:-https://github.com/${REPO_SLUG}.git}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/steelmoth-device-bridge}"
 NONINTERACTIVE="${NONINTERACTIVE:-0}"
 USE_USB=0
+EXPLICIT_DIR=0
 USE_TAILSCALE="${DEVICE_BRIDGE_TAILSCALE:-auto}"
 BRIDGE_PORT_ARG="${DEVICE_BRIDGE_PORT:-8095}"
 
@@ -31,7 +32,7 @@ while [ $# -gt 0 ]; do
     --usb) USE_USB=1; shift ;;
     --tailscale) USE_TAILSCALE=1; shift ;;
     --no-tailscale) USE_TAILSCALE=0; shift ;;
-    --dir) INSTALL_DIR="$2"; shift 2 ;;
+    --dir) INSTALL_DIR="$2"; EXPLICIT_DIR=1; shift 2 ;;
     --port) BRIDGE_PORT_ARG="$2"; shift 2 ;;
     -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -64,7 +65,7 @@ if [ "$USE_USB" = "0" ] && [ ! -e /dev/kvm ]; then
   echo "Warning: /dev/kvm was not detected. An Android emulator needs KVM hardware acceleration; consider --usb with a wiped spare phone or enable virtualization." >&2
 fi
 
-if [ -f "./docker-compose.yml" ] && [ -d "./gateway" ] && [ "${INSTALL_DIR}" = "$HOME/steelmoth-device-bridge" ]; then
+if [ "$EXPLICIT_DIR" = "0" ] && [ -f "./docker-compose.yml" ] && [ -d "./gateway" ] && [ "${INSTALL_DIR}" = "$HOME/steelmoth-device-bridge" ]; then
   TARGET_DIR="$(pwd)"
 else
   TARGET_DIR="${INSTALL_DIR}"
